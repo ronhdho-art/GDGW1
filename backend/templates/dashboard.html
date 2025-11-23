@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8" />
+    <title>Food Price Early-Warning Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        :root {
+            --bg: #0b0e11;
+            --panel: #11161f;
+            --border: #1f2b3a;
+            --accent: #f0b90b;
+            --muted: #6d7c93;
+            --text: #e7ecf3;
+            --event: #2fa4ff;
+            --sdg: #26d07c;
+        }
+        * { box-sizing: border-box; }
+        body {
+            font-family: "Consolas","SFMono-Regular","IBM Plex Mono",monospace;
+            margin: 0;
+            padding: 0;
+            background: var(--bg);
+            color: var(--text);
+        }
+        header {
+            padding: 14px 24px;
+            border-bottom: 1px solid var(--border);
+            background: linear-gradient(90deg, #0f1623, #0b0e11);
+            letter-spacing: 0.5px;
+            font-weight: 600;
+            color: var(--accent);
+        }
+        main {
+            padding: 24px;
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 16px;
+        }
+        .panel {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+            box-shadow: 0 6px 16px rgba(0,0,0,0.35);
+        }
+        h1, h2, h3, p { margin: 0 0 8px 0; }
+        h2 { color: var(--accent); font-size: 18px; }
+        .muted { color: var(--muted); font-size: 13px; }
+        #chart { background: #0e141d; border-radius: 6px; padding: 12px; }
+        #summary { margin-top: 10px; }
+        #summary p { line-height: 1.5; }
+        #learn-more { margin-top: 16px; }
+        #graph { border: 1px solid var(--border); margin-top: 1rem; background: #101825; }
+        #graph-legend { margin-top: 0.5rem; font-size: 0.9rem; color: var(--muted); }
+        #tooltip {
+            position: absolute;
+            background: #0f1623;
+            border: 1px solid var(--accent);
+            border-radius: 4px;
+            padding: 6px 8px;
+            font-size: 12px;
+            color: #f5f7fb;
+            box-shadow: 0 6px 16px rgba(0,0,0,0.45);
+            display: none;
+            pointer-events: none;
+            max-width: 260px;
+            z-index: 9999;
+        }
+        a { color: var(--accent); text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        @media (max-width: 960px) {
+            main { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+    <header>Food Price Early-Warning Terminal</header>
+    <main>
+        <section class="panel">
+            <h2>Price Spikes (MoM)</h2>
+            <p class="muted">BigQuery anomalies rendered in a terminal-style chart.</p>
+            <canvas id="chart" height="240"></canvas>
+        </section>
+
+        <section class="panel" id="summary">
+            <h2>Risk Summary</h2>
+            <p class="muted">Gemini highlights with SDG context.</p>
+            <p>Loading summary...</p>
+        </section>
+
+        <section class="panel" id="clusters">
+            <h2>Clustered Spikes (3-year window)</h2>
+            <p class="muted">Groups of ≥3 commodities with ±5%+ moves in the same 3-year span.</p>
+            <ul id="cluster-list" style="list-style:none; padding-left:0; margin:0;"></ul>
+        </section>
+
+        <section class="panel" id="learn-more" style="grid-column: 1 / -1;">
+            <h2>How to Learn More</h2>
+            <p class="muted">Explore how recent events connect to SDGs. Hover for details; click to open links.</p>
+            <canvas id="graph" width="800" height="450"></canvas>
+            <div id="graph-legend">Blue nodes: events | Green nodes: SDGs</div>
+        </section>
+    </main>
+    <div id="tooltip"></div>
+
+    <script>
+        const graphState = { nodes: [] };
+
+        async function loadAnomalies() {
+            const res = await fetch("/api/anomalies");
+            if (!res.ok) throw new Error("Failed to load anomalies");
+            return res.json();
+        }
+
+        async function loadSummary() {
+            const res = await fetch("/api/summary");
+            if (!res.ok) throw new Error("Failed to load summary");
+            return res.json();
+        }
+
+        function buildClusters(anomalies) {
+            const clusters = {};
+            anomalies.forEach(a => {
+                const pct = a.pct_change;
+                if (pct === null || pct === undefined) return;
+                if (Math.abs(pct) < 5) return; // threshold
+                const d = new Date(a.date);
+                if (isNaN(d.getTime())) return;
+                const y = d.getUTCFullYear();
+                const start = y - (y % 3);
+                const end = start + 2;
+                const key = `${start}-${end}`;
+                clusters[key] = clusters[key] || { span: key, items: [], commodities: new Set() };
+                clusters[key].items.push({
+                    commodity: a.commodity || "Index",
+                    date: a.date || "",
+                    pct: pct
+                });
+                clusters[key].commodities.add(a.commodity || "Index");
+            });
+            // Keep only clusters with >=3 distinct commodities
+            const result = Object.values(clusters)
+                .filter(c => c.commodities.size >= 3)
+                .map(c => {
+                    // Deduplicate by commodity & latest date
+                    return {
+                        span: c.span,
+                        items: c.items.slice(0, 6)
+                    };
+                });
+            return result;
+        }
+
+        function renderGraph(events) {
+            const canvas = document.getElementById("graph");
+            const ctx = canvas.getContext("2d");
+            const tooltip = document.getElementById("tooltip");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            if (!events || !events.length) {
+                ctx.fillText("No events to display", 10, 20);
+                graphState.nodes = [];
+                return;
+            }
+
+            const sdgSet = new Set();
+            events.forEach(e => (e.sdgs || []).forEach(s => sdgSet.add(s)));
+            const sdgNodes = Array.from(sdgSet).map((s, i) => ({ id: s, type: "sdg", idx: i }));
+            const eventNodes = events.map((e, i) => ({ id: e.id || `ev${i}`, label: e.label || e.id, source: e.source || "", sdgs: e.sdgs || [], type: "event", idx: i }));
+
+            const nodes = [...sdgNodes, ...eventNodes];
+            const links = [];
+            eventNodes.forEach(ev => {
+                ev.sdgs.forEach(s => {
+                    links.push({ source: ev.id, target: s });
+                });
+            });
+
+            const center = { x: canvas.width / 2, y: canvas.height / 2 };
+            const sdgRadius = Math.min(canvas.width, canvas.height) * 0.28;
+            const eventRadius = Math.min(canvas.width, canvas.height) * 0.42;
+
+            const nodePositions = {};
+            sdgNodes.forEach((n, i) => {
+                const angle = (2 * Math.PI * i) / sdgNodes.length;
+                nodePositions[n.id] = {
+                    x: center.x + sdgRadius * Math.cos(angle),
+                    y: center.y + sdgRadius * Math.sin(angle),
+                    type: n.type,
+                    label: n.id,
+                    url: "",
+                    radius: 12
+                };
+            });
+            eventNodes.forEach((n, i) => {
+                const angle = (2 * Math.PI * i) / Math.max(1, eventNodes.length);
+                nodePositions[n.id] = {
+                    x: center.x + eventRadius * Math.cos(angle),
+                    y: center.y + eventRadius * Math.sin(angle),
+                    type: n.type,
+                    label: n.label || n.id,
+                    source: n.source || "",
+                    url: n.url || "",
+                    radius: 12
+                };
+            });
+
+            // Edges
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+            ctx.lineWidth = 1.2;
+            links.forEach(l => {
+                const a = nodePositions[l.source];
+                const b = nodePositions[l.target];
+                if (!a || !b) return;
+                ctx.beginPath();
+                ctx.moveTo(a.x, a.y);
+                ctx.lineTo(b.x, b.y);
+                ctx.stroke();
+            });
+
+            // Nodes
+            nodes.forEach(n => {
+                const pos = nodePositions[n.id];
+                if (!pos) return;
+                const isSDG = n.type === "sdg";
+                const color = isSDG ? "#26d07c" : "#2fa4ff";
+                const radius = isSDG ? 11 : 9;
+                // glow
+                ctx.shadowColor = "rgba(0,0,0,0.45)";
+                ctx.shadowBlur = 6;
+                ctx.beginPath();
+                ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+                ctx.fillStyle = color;
+                ctx.fill();
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#ffffff22";
+                ctx.stroke();
+                ctx.shadowBlur = 0;
+                ctx.fillStyle = "#e7ecf3";
+                ctx.font = "10px 'SFMono-Regular','IBM Plex Mono',monospace";
+                ctx.fillText(pos.label.slice(0, 22), pos.x + radius + 8, pos.y + 4);
+            });
+
+            graphState.nodes = nodes.map(n => {
+                const pos = nodePositions[n.id];
+                return { ...n, ...pos };
+            });
+
+            // Hover handling
+            function findNode(evt) {
+                const rect = canvas.getBoundingClientRect();
+                const x = evt.clientX - rect.left;
+                const y = evt.clientY - rect.top;
+                return graphState.nodes.find(n => {
+                    const dx = n.x - x;
+                    const dy = n.y - y;
+                    const r = n.radius || 12;
+                    return dx * dx + dy * dy <= r * r;
+                });
+            }
+
+            canvas.onmousemove = (evt) => {
+                const node = findNode(evt);
+                if (node) {
+                    canvas.style.cursor = "pointer";
+                    tooltip.style.display = "block";
+                    tooltip.style.left = `${evt.pageX + 12}px`;
+                    tooltip.style.top = `${evt.pageY + 12}px`;
+                    const linkPart = node.url
+                        ? `<br/><a href='${node.url}' target='_blank'>Open link</a>`
+                        : "<br/><em>No link available</em>";
+                    tooltip.innerHTML = `<strong>${node.label}</strong><br/>${node.source || ""}${linkPart}`;
+                } else {
+                    canvas.style.cursor = "default";
+                    tooltip.style.display = "none";
+                }
+            };
+            canvas.onclick = (evt) => {
+                const node = findNode(evt);
+                if (node && node.url) {
+                    window.open(node.url, "_blank");
+                } else {
+                    tooltip.style.display = "none";
+                }
+            };
+        }
+
+        async function init() {
+            let anomalies = [];
+            let summary = { summary: "Summary unavailable", events: [] };
+            try {
+                anomalies = await loadAnomalies();
+                summary = await loadSummary();
+            } catch (err) {
+                console.error(err);
+                document.querySelector("#summary p").innerText = "Data unavailable right now.";
+                return;
+            }
+
+            // Chart data
+            const labels = anomalies.map(a => `${a.date || ''} | ${a.country || 'Global'} - ${a.commodity}`);
+            const values = anomalies.map(a => a.pct_change);
+
+            new Chart(document.getElementById("chart"), {
+                type: "bar",
+                data: {
+                    labels,
+                    datasets: [{
+                        label: "MoM Price Change (%)",
+                        data: values,
+                        backgroundColor: "rgba(47, 164, 255, 0.35)",
+                        borderColor: "#2fa4ff",
+                        borderWidth: 2,
+                        hoverBackgroundColor: "rgba(240, 185, 11, 0.55)",
+                        hoverBorderColor: "#f0b90b",
+                    }]
+                },
+                options: {
+                    plugins: {
+                        legend: { labels: { color: "#e7ecf3" } },
+                        tooltip: {
+                            backgroundColor: "#0f1623",
+                            titleColor: "#f0b90b",
+                            bodyColor: "#e7ecf3",
+                            callbacks: {
+                                label: (ctx) => `MoM change: ${ctx.raw?.toFixed ? ctx.raw.toFixed(1) : ctx.raw}%`,
+                                afterBody: (ctx) => {
+                                    const i = ctx[0].dataIndex;
+                                    const a = anomalies[i] || {};
+                                    return `Date: ${a.date || 'n/a'}`;
+                                }
+                            }
+                        }
+                    },
+                    scales: {
+                        x: { ticks: { color: "#e7ecf3" }, grid: { color: "rgba(255,255,255,0.05)" } },
+                        y: { ticks: { color: "#e7ecf3" }, grid: { color: "rgba(255,255,255,0.05)" } }
+                    }
+                }
+            });
+
+            document.querySelector("#summary p").innerText = summary.summary;
+            console.log("events from summary:", summary.events || []);
+            renderGraph(summary.events || []);
+
+            // Build and render clusters
+            const clusterList = document.getElementById("cluster-list");
+            clusterList.innerHTML = "";
+            const clusters = buildClusters(anomalies);
+            if (!clusters.length) {
+                const li = document.createElement("li");
+                li.className = "muted";
+                li.innerText = "No 3-year clusters found at ±5% threshold.";
+                clusterList.appendChild(li);
+            } else {
+                clusters.forEach(c => {
+                    const li = document.createElement("li");
+                    li.style.padding = "6px 0";
+                    li.style.borderBottom = "1px solid var(--border)";
+                    const header = document.createElement("div");
+                    header.style.color = "var(--accent)";
+                    header.style.fontWeight = "600";
+                    header.innerText = `Span ${c.span}`;
+                    li.appendChild(header);
+                    c.items.forEach(item => {
+                        const row = document.createElement("div");
+                        row.className = "muted";
+                        const pctTxt = (typeof item.pct === "number") ? item.pct.toFixed(1) + "%" : "n/a";
+                        row.innerText = `${item.date} · ${item.commodity} · ${pctTxt}`;
+                        li.appendChild(row);
+                    });
+                    clusterList.appendChild(li);
+                });
+            }
+        }
+
+        init();
+    </script>
+
+</body>
+</html>

@@ -1,6 +1,6 @@
 # # Uncomment lines below
-# # Ignore virtual environment
-# venv/
+# Ignore virtual environment
+venv/
 
-# # Ignore secrets folder
-# keys/
+# Ignore secrets folder
+keys/
